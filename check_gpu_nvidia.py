@@ -185,6 +185,23 @@ def evaluate_thresholds(gpus: List[GPUInfo], warn_mem: int, crit_mem: int,
     return worst_status, messages
 
 
+def describe_gpu(gpu: GPUInfo) -> str:
+    """One readable line with the current readings of a GPU."""
+    parts = []
+    if gpu.temperature is not None:
+        parts.append(f"{gpu.temperature:.0f}°C")
+    if gpu.fan_speed is not None:
+        parts.append(f"fan {gpu.fan_speed}%")
+    if gpu.power_draw is not None:
+        limit = f"/{gpu.power_limit:.0f}" if gpu.power_limit else ""
+        parts.append(f"power {gpu.power_draw:.0f}{limit} W")
+    if gpu.utilization_gpu is not None:
+        parts.append(f"util {gpu.utilization_gpu}%")
+    parts.append(f"memory {gpu.memory_used}/{gpu.memory_total} MiB ({gpu.memory_usage_percent:.1f}%)")
+    parts.append(f"driver {gpu.driver_version}")
+    return f"GPU {gpu.index} {gpu.name}: " + ", ".join(parts)
+
+
 def build_perfdata(gpus: List[GPUInfo]) -> str:
     """Build Nagios perfdata string."""
     perfdata_parts = []
@@ -325,7 +342,8 @@ Nagios Server (check_ncpa):
         
         # Build output
         status_str = status.name
-        summary = f"GPU {status_str} - localhost: {len(gpus)} GPU(s) | {build_perfdata(gpus)}"
+        details = "; ".join(describe_gpu(g) for g in gpus)
+        summary = f"GPU {status_str} - {details} | {build_perfdata(gpus)}"
         
         print(summary)
         if args.verbose or status != NagiosStatus.OK:

@@ -94,12 +94,12 @@ check_nrpe -H gpu-host -c check_gpu
 
 **Nagios Format:**
 ```
-GPU OK - localhost: 2 GPU(s) | gpu0_mem_used=4096MiB;;;0;24576 gpu0_mem_pct=16.7%;;;0;100 gpu0_temp=45C;;;0; gpu0_power=45.2W;;;0;250.0 gpu0_power_pct=18.1%;;;0;100 gpu0_util=12%;;;0;100 gpu0_mem_util=15%;;;0;100 gpu1_mem_used=0MiB;;;0;24576 gpu1_mem_pct=0.0%;;;0;100 ...
+GPU OK - GPU 0 NVIDIA A100-SXM4-40GB: 45°C, fan 35%, power 45/250 W, util 12%, memory 4096/24576 MiB (16.7%), driver 535.154.05; GPU 1 ... | gpu0_mem_used=4096MiB;;;0;24576 gpu0_mem_pct=16.7%;;;0;100 gpu0_temp=45C;;;0; gpu0_power=45.2W;;;0;250.0 gpu0_power_pct=18.1%;;;0;100 gpu0_util=12%;;;0;100 gpu0_mem_util=15%;;;0;100 gpu1_mem_used=0MiB;;;0;24576 gpu1_mem_pct=0.0%;;;0;100 ...
 ```
 
 **Verbose:**
 ```
-GPU OK - localhost: 2 GPU(s) | gpu0_mem_used=4096MiB;;;0;24576 ...
+GPU OK - GPU 0 NVIDIA A100-SXM4-40GB: 45°C, ...; GPU 1 ... | gpu0_mem_used=4096MiB;;;0;24576 ...
   GPU 0 memory OK: 16.7% (4096/24576 MiB)
   GPU 0 temp OK: 45°C
   GPU 0 power OK: 18.1% (45.2/250.0 W)
