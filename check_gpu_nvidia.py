@@ -9,6 +9,7 @@ import subprocess
 import sys
 import json
 import re
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional, List
 from enum import IntEnum
@@ -29,7 +30,7 @@ class GPUInfo:
     memory_total: int  # MiB
     memory_used: int   # MiB
     memory_free: int   # MiB
-    temperature: Optional[int]  # Celsius
+    temperature: Optional[float]  # Celsius
     power_draw: Optional[float]  # Watts
     power_limit: Optional[float]  # Watts
     utilization_gpu: Optional[int]  # Percent
@@ -70,7 +71,7 @@ def parse_nvidia_smi_output(output: str) -> List[GPUInfo]:
                 memory_total=int(parts[3].replace(' MiB', '')),
                 memory_used=int(parts[4].replace(' MiB', '')),
                 memory_free=int(parts[5].replace(' MiB', '')),
-                temperature=int(parts[6]) if parts[6] not in ('[Not Supported]', '[N/A]') else None,
+                temperature=float(parts[6]) if parts[6] not in ('[Not Supported]', '[N/A]') else None,
                 power_draw=float(parts[7].replace(' W', '')) if parts[7] not in ('[Not Supported]', '[N/A]') else None,
                 power_limit=float(parts[8].replace(' W', '')) if parts[8] not in ('[Not Supported]', '[N/A]') else None,
                 utilization_gpu=int(parts[9].replace(' %', '')) if parts[9] not in ('[Not Supported]', '[N/A]') else None,
@@ -84,6 +85,21 @@ def parse_nvidia_smi_output(output: str) -> List[GPUInfo]:
     return gpus
 
 
+def nvidia_gpu_present_on_pci_bus() -> bool:
+    """Return whether sysfs exposes an NVIDIA display/3D controller."""
+    for vendor_path in Path("/sys/bus/pci/devices").glob("*/vendor"):
+        try:
+            class_path = vendor_path.with_name("class")
+            if (
+                vendor_path.read_text().strip().lower() == "0x10de"
+                and class_path.read_text().strip().lower().startswith("0x03")
+            ):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def run_nvidia_smi(timeout: int = 30) -> str:
     """Run nvidia-smi locally."""
     query = (
@@ -95,7 +111,10 @@ def run_nvidia_smi(timeout: int = 30) -> str:
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if result.returncode != 0:
-            raise RuntimeError(f"nvidia-smi failed: {result.stderr}")
+            detail = (result.stderr or result.stdout).strip() or "no diagnostic output"
+            raise RuntimeError(
+                f"nvidia-smi failed (exit {result.returncode}): {detail}"
+            )
         return result.stdout
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"nvidia-smi timed out after {timeout}s")
@@ -235,9 +254,22 @@ Nagios Server (check_ncpa):
     args = parser.parse_args()
     
     try:
+        if not nvidia_gpu_present_on_pci_bus():
+            print("CRITICAL: NVIDIA GPU not detected on PCI bus")
+            sys.exit(NagiosStatus.CRITICAL)
+
         # Run nvidia-smi locally (NCPA executes this on the monitored host)
         output = run_nvidia_smi(timeout=args.timeout)
         
+        # NVIDIA replaces numeric telemetry with this marker when the GPU has
+        # entered a fatal state. Classify it before parsing numeric CSV fields.
+        if "gpu requires reset" in output.lower() or "reset required" in output.lower():
+            if args.json:
+                print(json.dumps({"host": "localhost", "status": "critical", "reason": "gpu_requires_reset"}))
+            else:
+                print("CRITICAL: NVIDIA GPU requires reset")
+            sys.exit(NagiosStatus.CRITICAL)
+
         # Parse GPU info
         gpus = parse_nvidia_smi_output(output)
         
