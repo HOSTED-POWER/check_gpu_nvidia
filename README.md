@@ -148,6 +148,20 @@ Override with `--warn-mem`, `--crit-mem`, `--warn-temp`, `--crit-temp`, `--warn-
 A threshold of `0` disables alerting on that metric; it stays in the perfdata. Use it for GPU memory on hosts where the
 application preallocates VRAM (vLLM, TensorRT, ...), and for utilization and power on hosts that run the GPU at full load.
 
+## Thermal Headroom
+
+NVIDIA reports how many °C each GPU has left before its own maximum operating temperature
+(`temperature.gpu.tlimit`, T.Limit). Each model has a different maximum, and recent GPUs (Blackwell)
+regulate themselves close to it under load, so fixed `--warn-temp`/`--crit-temp` values either alert on
+normal load or come too late. Alert on headroom instead (off unless given):
+
+```bash
+./check_gpu_nvidia.py --warn-temp 0 --crit-temp 0 --warn-headroom 0 --crit-headroom -3
+```
+
+`0` means the GPU reached its maximum and slows itself down; it shuts down at about `-5`. Headroom is in the
+status line and the `gpu<N>_temp_headroom` perfdata. Drivers without the field are queried without it.
+
 ## GPU Health
 
 Independent of the thresholds, the check is CRITICAL when:
@@ -163,6 +177,7 @@ Each GPU exports:
 - `gpu<N>_mem_used` (MiB)
 - `gpu<N>_mem_pct` (%)
 - `gpu<N>_temp` (C)
+- `gpu<N>_temp_headroom` (C, °C left before the maximum operating temperature)
 - `gpu<N>_power` (W)
 - `gpu<N>_power_pct` (%)
 - `gpu<N>_util` (%)

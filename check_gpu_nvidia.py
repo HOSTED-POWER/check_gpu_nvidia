@@ -36,6 +36,7 @@ class GPUInfo:
     utilization_gpu: Optional[int]  # Percent
     utilization_memory: Optional[int]  # Percent
     fan_speed: Optional[int]  # Percent
+    temp_headroom: Optional[float] = None  # Celsius left before max operating temperature
 
     @property
     def memory_usage_percent(self) -> float:
@@ -74,6 +75,7 @@ def parse_nvidia_smi_output(output: str) -> List[GPUInfo]:
                 utilization_gpu=int(parts[9].replace(' %', '')) if parts[9] not in ('[Not Supported]', '[N/A]') else None,
                 utilization_memory=int(parts[10].replace(' %', '')) if parts[10] not in ('[Not Supported]', '[N/A]') else None,
                 fan_speed=int(parts[11].replace(' %', '')) if len(parts) > 11 and parts[11] not in ('[Not Supported]', '[N/A]') else None,
+                temp_headroom=float(parts[12]) if len(parts) > 12 and parts[12] not in ('[Not Supported]', '[N/A]') else None,
             )
             gpus.append(gpu)
         except (ValueError, IndexError):
@@ -100,18 +102,27 @@ def nvidia_gpus_on_pci_bus() -> int:
     return count
 
 
-def run_nvidia_smi(timeout: int = 30) -> str:
+# Degrees left before the GPU's own maximum operating temperature (T.Limit).
+HEADROOM_FIELD = "temperature.gpu.tlimit"
+
+
+def run_nvidia_smi(timeout: int = 30, headroom: bool = True) -> str:
     """Run nvidia-smi locally."""
     query = (
         "index,name,driver_version,memory.total,memory.used,memory.free,"
         "temperature.gpu,power.draw,power.limit,utilization.gpu,utilization.memory,fan.speed"
     )
+    if headroom:
+        query += "," + HEADROOM_FIELD
     cmd = ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"]
     
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip() or "no diagnostic output"
+            # Drivers that predate the headroom field reject the whole query.
+            if headroom and HEADROOM_FIELD in detail and "not a valid field" in detail.lower():
+                return run_nvidia_smi(timeout, headroom=False)
             raise RuntimeError(
                 f"nvidia-smi failed (exit {result.returncode}): {detail}"
             )
@@ -125,7 +136,9 @@ def run_nvidia_smi(timeout: int = 30) -> str:
 def evaluate_thresholds(gpus: List[GPUInfo], warn_mem: int, crit_mem: int,
                         warn_temp: int, crit_temp: int,
                         warn_power: int, crit_power: int,
-                        warn_util: int, crit_util: int) -> Tuple[NagiosStatus, List[str]]:
+                        warn_util: int, crit_util: int,
+                        warn_headroom: Optional[float] = None,
+                        crit_headroom: Optional[float] = None) -> Tuple[NagiosStatus, List[str]]:
     """Evaluate all GPUs against thresholds. Returns (worst_status, messages)."""
     worst_status = NagiosStatus.OK
     messages = []
@@ -179,6 +192,19 @@ def evaluate_thresholds(gpus: List[GPUInfo], warn_mem: int, crit_mem: int,
             else:
                 gpu_msgs.append(f"GPU {gpu.index} utilization OK: {gpu.utilization_gpu}%")
         
+        # Thermal headroom: alerts when the GPU has this many degrees or fewer left
+        # before its own maximum operating temperature (lower is worse).
+        if gpu.temp_headroom is not None:
+            left = f"{gpu.temp_headroom:.0f}°C below its maximum temperature ({gpu.temperature}°C now)"
+            if crit_headroom is not None and gpu.temp_headroom <= crit_headroom:
+                gpu_status = max(gpu_status, NagiosStatus.CRITICAL)
+                gpu_msgs.append(f"GPU {gpu.index} thermal headroom CRITICAL: {left}")
+            elif warn_headroom is not None and gpu.temp_headroom <= warn_headroom:
+                gpu_status = max(gpu_status, NagiosStatus.WARNING)
+                gpu_msgs.append(f"GPU {gpu.index} thermal headroom WARNING: {left}")
+            else:
+                gpu_msgs.append(f"GPU {gpu.index} thermal headroom OK: {left}")
+
         worst_status = max(worst_status, gpu_status)
         messages.extend(gpu_msgs)
     
@@ -189,7 +215,8 @@ def describe_gpu(gpu: GPUInfo) -> str:
     """One readable line with the current readings of a GPU."""
     parts = []
     if gpu.temperature is not None:
-        parts.append(f"{gpu.temperature:.0f}°C")
+        headroom = f" ({gpu.temp_headroom:.0f}°C headroom)" if gpu.temp_headroom is not None else ""
+        parts.append(f"{gpu.temperature:.0f}°C{headroom}")
     if gpu.fan_speed is not None:
         parts.append(f"fan {gpu.fan_speed}%")
     if gpu.power_draw is not None:
@@ -211,6 +238,8 @@ def build_perfdata(gpus: List[GPUInfo]) -> str:
         perfdata_parts.append(f"{prefix}_mem_pct={gpu.memory_usage_percent:.1f}%;;;0;100")
         if gpu.temperature is not None:
             perfdata_parts.append(f"{prefix}_temp={gpu.temperature}C;;;0;")
+        if gpu.temp_headroom is not None:
+            perfdata_parts.append(f"{prefix}_temp_headroom={gpu.temp_headroom}C;;;;")
         if gpu.power_draw is not None:
             perfdata_parts.append(f"{prefix}_power={gpu.power_draw:.1f}W;;;0;{gpu.power_limit or ''}")
         if gpu.power_usage_percent is not None:
@@ -267,6 +296,10 @@ Nagios Server (check_ncpa):
     parser.add_argument("--crit-power", type=int, default=95, help="Critical threshold for power usage %% (default: 95)")
     parser.add_argument("--warn-util", type=int, default=90, help="Warning threshold for GPU utilization %% (default: 90)")
     parser.add_argument("--crit-util", type=int, default=98, help="Critical threshold for GPU utilization %% (default: 98)")
+    # Thermal headroom (°C left before the GPU's max operating temperature); off unless given.
+    # Better than --warn-temp/--crit-temp on GPUs that regulate themselves close to their limit.
+    parser.add_argument("--warn-headroom", type=float, help="Warning when thermal headroom is at or below this many °C (e.g. 0)")
+    parser.add_argument("--crit-headroom", type=float, help="Critical when thermal headroom is at or below this many °C (e.g. -3)")
     
     # Output options
     parser.add_argument("--json", action="store_true", help="Output JSON instead of Nagios format")
@@ -337,7 +370,8 @@ Nagios Server (check_ncpa):
             gpus, args.warn_mem, args.crit_mem,
             args.warn_temp, args.crit_temp,
             args.warn_power, args.crit_power,
-            args.warn_util, args.crit_util
+            args.warn_util, args.crit_util,
+            args.warn_headroom, args.crit_headroom,
         )
         
         # Build output
