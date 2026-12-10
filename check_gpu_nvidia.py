@@ -11,7 +11,7 @@ import json
 import re
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from enum import IntEnum
 
 
@@ -60,9 +60,6 @@ def parse_nvidia_smi_output(output: str) -> List[GPUInfo]:
         if not line.strip():
             continue
         parts = [p.strip() for p in line.split(',')]
-        if len(parts) < 10:
-            continue
-            
         try:
             gpu = GPUInfo(
                 index=int(parts[0]),
@@ -79,14 +76,17 @@ def parse_nvidia_smi_output(output: str) -> List[GPUInfo]:
                 fan_speed=int(parts[11].replace(' %', '')) if len(parts) > 11 and parts[11] not in ('[Not Supported]', '[N/A]') else None,
             )
             gpus.append(gpu)
-        except (ValueError, IndexError) as e:
-            print(f"Warning: Failed to parse GPU line {i}: {line}", file=sys.stderr)
-            
+        except (ValueError, IndexError):
+            # A field nvidia-smi could not read ([Unknown Error], ...) means the
+            # GPU is unhealthy: never drop it and report the remaining GPUs as OK.
+            raise RuntimeError(f"cannot read GPU telemetry: {line}")
+
     return gpus
 
 
-def nvidia_gpu_present_on_pci_bus() -> bool:
-    """Return whether sysfs exposes an NVIDIA display/3D controller."""
+def nvidia_gpus_on_pci_bus() -> int:
+    """Count the NVIDIA display/3D controllers that sysfs exposes."""
+    count = 0
     for vendor_path in Path("/sys/bus/pci/devices").glob("*/vendor"):
         try:
             class_path = vendor_path.with_name("class")
@@ -94,10 +94,10 @@ def nvidia_gpu_present_on_pci_bus() -> bool:
                 vendor_path.read_text().strip().lower() == "0x10de"
                 and class_path.read_text().strip().lower().startswith("0x03")
             ):
-                return True
+                count += 1
         except OSError:
             continue
-    return False
+    return count
 
 
 def run_nvidia_smi(timeout: int = 30) -> str:
@@ -125,7 +125,7 @@ def run_nvidia_smi(timeout: int = 30) -> str:
 def evaluate_thresholds(gpus: List[GPUInfo], warn_mem: int, crit_mem: int,
                         warn_temp: int, crit_temp: int,
                         warn_power: int, crit_power: int,
-                        warn_util: int, crit_util: int) -> tuple[NagiosStatus, List[str]]:
+                        warn_util: int, crit_util: int) -> Tuple[NagiosStatus, List[str]]:
     """Evaluate all GPUs against thresholds. Returns (worst_status, messages)."""
     worst_status = NagiosStatus.OK
     messages = []
@@ -193,7 +193,7 @@ def build_perfdata(gpus: List[GPUInfo]) -> str:
         perfdata_parts.append(f"{prefix}_mem_used={gpu.memory_used}MiB;;;0;{gpu.memory_total}")
         perfdata_parts.append(f"{prefix}_mem_pct={gpu.memory_usage_percent:.1f}%;;;0;100")
         if gpu.temperature is not None:
-            perfdata_parts.append(f"{prefix}_temp={gpu.temperature}°C;;;0;")
+            perfdata_parts.append(f"{prefix}_temp={gpu.temperature}C;;;0;")
         if gpu.power_draw is not None:
             perfdata_parts.append(f"{prefix}_power={gpu.power_draw:.1f}W;;;0;{gpu.power_limit or ''}")
         if gpu.power_usage_percent is not None:
@@ -218,6 +218,9 @@ Examples:
   
   # Custom thresholds
   %(prog)s --warn-mem 80 --crit-mem 95 --warn-temp 80 --crit-temp 90
+
+  # Never alert on memory (e.g. vLLM preallocates VRAM); 0 disables a threshold
+  %(prog)s --warn-mem 0 --crit-mem 0
   
   # Output JSON for programmatic use
   %(prog)s --json
@@ -237,7 +240,8 @@ Nagios Server (check_ncpa):
     parser.add_argument("-i", "--ssh-key", help="(Deprecated) SSH private key path")
     parser.add_argument("-t", "--timeout", type=int, default=30, help="Command timeout (default: 30s)")
     
-    # Threshold options (percentages)
+    # Threshold options (percentages); 0 disables alerting on that metric
+    # (it stays in the perfdata), e.g. memory on hosts that preallocate VRAM
     parser.add_argument("--warn-mem", type=int, default=80, help="Warning threshold for memory usage %% (default: 80)")
     parser.add_argument("--crit-mem", type=int, default=95, help="Critical threshold for memory usage %% (default: 95)")
     parser.add_argument("--warn-temp", type=int, default=80, help="Warning threshold for temperature °C (default: 80)")
@@ -252,9 +256,14 @@ Nagios Server (check_ncpa):
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     
     args = parser.parse_args()
-    
+    for name in ("warn_mem", "crit_mem", "warn_temp", "crit_temp",
+                 "warn_power", "crit_power", "warn_util", "crit_util"):
+        if getattr(args, name) == 0:
+            setattr(args, name, float("inf"))
+
     try:
-        if not nvidia_gpu_present_on_pci_bus():
+        pci_gpus = nvidia_gpus_on_pci_bus()
+        if not pci_gpus:
             print("CRITICAL: NVIDIA GPU not detected on PCI bus")
             sys.exit(NagiosStatus.CRITICAL)
 
@@ -273,9 +282,9 @@ Nagios Server (check_ncpa):
         # Parse GPU info
         gpus = parse_nvidia_smi_output(output)
         
-        if not gpus:
-            print("UNKNOWN: No GPUs found or failed to parse nvidia-smi output")
-            sys.exit(NagiosStatus.UNKNOWN)
+        if len(gpus) < pci_gpus:
+            print(f"CRITICAL: nvidia-smi sees {len(gpus)} of the {pci_gpus} NVIDIA GPU(s) on the PCI bus")
+            sys.exit(NagiosStatus.CRITICAL)
         
         if args.json:
             # JSON output for programmatic use
@@ -326,8 +335,10 @@ Nagios Server (check_ncpa):
         sys.exit(status)
         
     except RuntimeError as e:
-        print(f"UNKNOWN: {e}")
-        sys.exit(NagiosStatus.UNKNOWN)
+        # The GPU is on the PCI bus, so a driver that cannot report on it
+        # (not loaded, GPU lost, nvidia-smi hanging) means the GPU is unusable.
+        print(f"CRITICAL: {e}")
+        sys.exit(NagiosStatus.CRITICAL)
     except Exception as e:
         print(f"UNKNOWN: Unexpected error: {e}")
         sys.exit(NagiosStatus.UNKNOWN)

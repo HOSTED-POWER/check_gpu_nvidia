@@ -20,7 +20,7 @@
 
 ## Requirements
 
-- Python 3.6+
+- Python 3.7+
 - NVIDIA drivers with `nvidia-smi` in PATH
 - For NCPA: NCPA agent installed on GPU host
 - For NRPE: NRPE daemon with command definition
@@ -94,7 +94,7 @@ check_nrpe -H gpu-host -c check_gpu
 
 **Nagios Format:**
 ```
-GPU OK - localhost: 2 GPU(s) | gpu0_mem_used=4096MiB;;;0;24576 gpu0_mem_pct=16.7%;;;0;100 gpu0_temp=45°C;;;0; gpu0_power=45.2W;;;0;250.0 gpu0_power_pct=18.1%;;;0;100 gpu0_util=12%;;;0;100 gpu0_mem_util=15%;;;0;100 gpu1_mem_used=0MiB;;;0;24576 gpu1_mem_pct=0.0%;;;0;100 ...
+GPU OK - localhost: 2 GPU(s) | gpu0_mem_used=4096MiB;;;0;24576 gpu0_mem_pct=16.7%;;;0;100 gpu0_temp=45C;;;0; gpu0_power=45.2W;;;0;250.0 gpu0_power_pct=18.1%;;;0;100 gpu0_util=12%;;;0;100 gpu0_mem_util=15%;;;0;100 gpu1_mem_used=0MiB;;;0;24576 gpu1_mem_pct=0.0%;;;0;100 ...
 ```
 
 **Verbose:**
@@ -145,13 +145,24 @@ GPU OK - localhost: 2 GPU(s) | gpu0_mem_used=4096MiB;;;0;24576 ...
 | GPU Utilization % | 90% | 98% |
 
 Override with `--warn-mem`, `--crit-mem`, `--warn-temp`, `--crit-temp`, `--warn-power`, `--crit-power`, `--warn-util`, `--crit-util`.
+A threshold of `0` disables alerting on that metric; it stays in the perfdata. Use it for GPU memory on hosts where the
+application preallocates VRAM (vLLM, TensorRT, ...), and for utilization and power on hosts that run the GPU at full load.
+
+## GPU Health
+
+Independent of the thresholds, the check is CRITICAL when:
+
+- no NVIDIA display/3D controller is on the PCI bus;
+- `nvidia-smi` sees fewer GPUs than the PCI bus has (a GPU fell off the bus or the driver did not bind it);
+- `nvidia-smi` fails, times out or is missing (driver not loaded, GPU lost);
+- a GPU reports `[GPU requires reset]` or a value `nvidia-smi` cannot read (`[Unknown Error]`).
 
 ## Perfdata Metrics
 
 Each GPU exports:
 - `gpu<N>_mem_used` (MiB)
 - `gpu<N>_mem_pct` (%)
-- `gpu<N>_temp` (°C)
+- `gpu<N>_temp` (C)
 - `gpu<N>_power` (W)
 - `gpu<N>_power_pct` (%)
 - `gpu<N>_util` (%)
